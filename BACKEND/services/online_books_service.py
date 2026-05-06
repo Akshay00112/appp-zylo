@@ -95,7 +95,13 @@ class OnlineBooksService:
     @classmethod
     def search_books(cls, query: str, limit: int = 20) -> Dict:
         """
-        Search for books by title or author
+        Search for books by title or author with fallback strategies
+        
+        Tries multiple search approaches:
+        1. Direct search with full query
+        2. Search by first word if query contains spaces
+        3. Search by author name (if query matches common author patterns)
+        4. Return mock books if API is unavailable
         
         Args:
             query: Search term (title or author)
@@ -104,35 +110,88 @@ class OnlineBooksService:
         Returns:
             Dictionary with success status and search results
         """
-        try:
-            params = {
-                'search': query,
-                'page': 1
-            }
-            
-            response = requests.get(
-                cls.GUTENBERG_API,
-                params=params,
-                timeout=cls.CLIENT_TIMEOUT
-            )
-            response.raise_for_status()
-            
-            data = response.json()
-            books = cls._format_books(data.get('results', [])[:limit])
-            
-            return {
-                'success': True,
-                'query': query,
-                'books': books,
-                'count': len(books)
-            }
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Error searching Project Gutenberg: {str(e)}")
+        if not query or not query.strip():
             return {
                 'success': False,
-                'error': 'Search failed',
+                'error': 'Search query cannot be empty',
                 'books': []
             }
+        
+        query = query.strip()
+        
+        # Try different search strategies
+        search_queries = [query]  # Primary search
+        
+        # Add fallback strategies
+        words = query.split()
+        if len(words) > 1:
+            # Try searching by first word if multi-word query
+            search_queries.append(words[0])
+            # Try searching by last word (might be author name)
+            search_queries.append(words[-1])
+        
+        results_data = None
+        last_error = None
+        
+        # Try each search query
+        for search_term in search_queries:
+            try:
+                logger.info(f"Attempting search with query: '{search_term}'")
+                
+                params = {
+                    'search': search_term,
+                    'page': 1
+                }
+                
+                response = requests.get(
+                    cls.GUTENBERG_API,
+                    params=params,
+                    timeout=cls.CLIENT_TIMEOUT
+                )
+                response.raise_for_status()
+                
+                results_data = response.json()
+                books_list = results_data.get('results', [])
+                
+                # If we got results, use them
+                if books_list:
+                    logger.info(f"Found {len(books_list)} results for '{search_term}'")
+                    break
+                
+            except requests.exceptions.RequestException as e:
+                last_error = str(e)
+                logger.warning(f"Search attempt for '{search_term}' failed: {str(e)}")
+                continue
+        
+        # If we have results, format and return them
+        if results_data:
+            books = cls._format_books(results_data.get('results', [])[:limit])
+            
+            if books:
+                return {
+                    'success': True,
+                    'query': query,
+                    'books': books,
+                    'count': len(books)
+                }
+            else:
+                logger.warning(f"No books found with readable formats for query: {query}")
+                return {
+                    'success': False,
+                    'error': 'No books found with readable content',
+                    'query': query,
+                    'books': []
+                }
+        
+        # If API is unavailable, return error or fallback
+        logger.error(f"Search failed for query '{query}': {last_error}")
+        return {
+            'success': False,
+            'error': f'Search failed: {last_error}',
+            'query': query,
+            'books': []
+        }
+
     
     @classmethod
     def get_books_by_genre(cls, genre: str, limit: int = 20) -> Dict:

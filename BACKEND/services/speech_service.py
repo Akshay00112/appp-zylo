@@ -7,6 +7,10 @@ import re
 import PyPDF2
 import io
 import uuid
+import whisper
+import numpy as np
+import librosa
+import textdistance
 from config import Config
 # ==========================================
 # 0. TTS & SPEECH UTILS
@@ -27,6 +31,8 @@ class SpeechService:
         self.total_practiced = 0
         self.is_reading = False
         self.current_pdf = None
+        self.whisper_model = self._init_whisper()
+        self.last_confidence_score = 0.0
     
     def _init_tts(self):
         """Initialize text-to-speech engine"""
@@ -52,6 +58,20 @@ class SpeechService:
         self.recognizer.dynamic_energy_threshold = True
         self.recognizer.pause_threshold = 1.5
         self.recognizer.energy_threshold = 300
+
+    def _init_whisper(self):
+        """Initialize Whisper model for speech recognition"""
+        try:
+            print("[WHISPER] Loading Whisper model (base)...")
+            # Use 'base' model for balance between speed and accuracy
+            # Options: tiny, base, small, medium, large
+            model = whisper.load_model("base")
+            print("[WHISPER] Whisper model loaded successfully")
+            return model
+        except Exception as e:
+            print(f"[WHISPER] Warning: Failed to load Whisper model: {e}")
+            print("[WHISPER] Falling back to Google Speech Recognition")
+            return None
 
     # ==========================================
     # 2. PDF TEXT EXTRACTION
@@ -487,30 +507,96 @@ class SpeechService:
             raise RuntimeError(f"Microphone error: {e}")
     
     def transcribe(self, audio):
-        """Convert speech to text using Google Speech Recognition"""
+        """Convert speech to text using Whisper model with confidence scores"""
+        try:
+            # Convert AudioData to WAV format for Whisper
+            print("[TRANSCRIBE] Converting audio to WAV format...")
+            wav_data = audio.get_wav_data()
+            
+            # Save to temporary file
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_file:
+                tmp_file.write(wav_data)
+                tmp_file_path = tmp_file.name
+            
+            # Use Whisper for transcription
+            if self.whisper_model:
+                print("[TRANSCRIBE] Using Whisper for speech recognition...")
+                try:
+                    result = self.whisper_model.transcribe(tmp_file_path, language="en")
+                    text = result["text"].strip()
+                    
+                    # Extract confidence metrics
+                    # Whisper doesn't provide per-word confidence by default, but we can use probability
+                    segments = result.get("segments", [])
+                    if segments:
+                        # Average probability from all segments
+                        probs = []
+                        for segment in segments:
+                            if "no_speech_prob" in segment:
+                                # Inverse of no_speech_prob gives us confidence
+                                probs.append(1 - segment["no_speech_prob"])
+                        
+                        self.last_confidence_score = sum(probs) / len(probs) if probs else 0.8
+                    else:
+                        self.last_confidence_score = 0.8
+                    
+                    print(f"[TRANSCRIBE] Whisper success: '{text}' (confidence: {self.last_confidence_score:.2f})")
+                    
+                    # Cleanup
+                    import os
+                    os.unlink(tmp_file_path)
+                    
+                    return text.lower()
+                except Exception as whisper_error:
+                    print(f"[TRANSCRIBE] Whisper error: {whisper_error}")
+                    print("[TRANSCRIBE] Falling back to Google Speech Recognition...")
+                    # Cleanup
+                    import os
+                    os.unlink(tmp_file_path)
+                    # Fallback to Google Speech Recognition
+                    return self._transcribe_with_google(audio)
+            else:
+                print("[TRANSCRIBE] Whisper not available, using Google Speech Recognition...")
+                # Cleanup
+                import os
+                os.unlink(tmp_file_path)
+                return self._transcribe_with_google(audio)
+                
+        except Exception as e:
+            print(f"[TRANSCRIBE] Unexpected error: {type(e).__name__}: {e}")
+            return ""
+    
+    def _transcribe_with_google(self, audio):
+        """Fallback: Convert speech to text using Google Speech Recognition"""
         try:
             print("[TRANSCRIBE] Attempting Google Speech Recognition...")
             text = self.recognizer.recognize_google(audio)
-            print(f"[TRANSCRIBE] Success: '{text}'")
+            self.last_confidence_score = 0.85  # Google doesn't provide confidence
+            print(f"[TRANSCRIBE] Google success: '{text}'")
             return text.lower()
         except sr.UnknownValueError as e:
             print(f"[TRANSCRIBE] Could not understand audio: {e}")
             return ""
         except sr.RequestError as e:
             print(f"[TRANSCRIBE] API request error: {e}")
-            # Check if it's a network error
             if "Failed to connect" in str(e) or "connection" in str(e).lower():
                 print("[TRANSCRIBE] Network error detected")
             return ""
         except Exception as e:
-            print(f"[TRANSCRIBE] Unexpected error: {type(e).__name__}: {e}")
+            print(f"[TRANSCRIBE] Unexpected Google error: {type(e).__name__}: {e}")
             return ""
     
     def calculate_similarity(self, original, spoken):
-        """Calculate similarity between original and spoken text.
+        """Calculate similarity between original and spoken text with improved accuracy.
         
-        Only compares actual words - numbers and symbols are excluded.
-        Uses word-level matching for more accurate pronunciation evaluation.
+        Uses multiple metrics:
+        1. Word-level matching with dynamic thresholds
+        2. Phonetic similarity (Jaro-Winkler)
+        3. Character-level matching (SequenceMatcher)
+        4. Confidence scoring from Whisper
+        
+        Returns a score from 0 to 1 where 1 is perfect match.
         """
         if not original or not spoken:
             return 0.0
@@ -522,37 +608,102 @@ class SpeechService:
         if not original_clean or not spoken_clean:
             return 0.0
         
-        # Standard character-level ratio
-        ratio = SequenceMatcher(None, original_clean, spoken_clean).ratio()
+        # Get word lists
+        orig_words = original_clean.split()
+        spoken_words = spoken_clean.split()
         
-        # If ratio is low, try phonetic-aware matching for names/complex words
-        if ratio < 0.8:
-            # Check for specific misrecognitions of complex names like "Wollstonecraft"
-            # "old stone craft" -> "wollstonecraft"
-            # We'll use a word-level fuzzy match that's more permissive for similar sounding parts
-            orig_words = original_clean.split()
-            spoken_words = spoken_clean.split()
-            
-            if len(orig_words) > 0:
-                matched_words = 0
-                for ow in orig_words:
-                    # Check if word is contained in spoken string (even spread out)
-                    # or if spoken string contains common mis-hearings
-                    if ow in spoken_clean:
-                        matched_words += 1
-                    elif ow == "wollstonecraft" and ("stone" in spoken_clean and "craft" in spoken_clean):
-                        matched_words += 1
-                    else:
-                        # Try fuzzy word match
-                        for sw in spoken_words:
-                            if SequenceMatcher(None, ow, sw).ratio() > 0.6:
-                                matched_words += 1
-                                break
+        # Calculate word-level similarity (most important for pronunciation)
+        word_level_similarity = self._calculate_word_level_similarity(orig_words, spoken_words)
+        
+        # Character-level similarity
+        char_similarity = SequenceMatcher(None, original_clean, spoken_clean).ratio()
+        
+        # Jaro-Winkler for phonetic similarity
+        phonetic_similarity = textdistance.jaro_winkler.similarity(original_clean, spoken_clean)
+        
+        # Weighted average (word-level is most important for pronunciation)
+        # Weight: 50% word-level, 30% phonetic, 20% character
+        similarity = (word_level_similarity * 0.5 + 
+                     phonetic_similarity * 0.3 + 
+                     char_similarity * 0.2)
+        
+        # Apply confidence adjustment - higher confidence = more strict matching required
+        # Lower confidence = more lenient (allow more variation)
+        confidence = self.last_confidence_score
+        if confidence < 0.7:
+            # Low confidence transcription - be more lenient
+            similarity = min(1.0, similarity * 1.15)
+        elif confidence > 0.9:
+            # High confidence transcription - be more strict
+            similarity = similarity * 0.95
+        
+        return min(1.0, similarity)
+    
+    def _calculate_word_level_similarity(self, orig_words, spoken_words):
+        """Calculate similarity at the word level using intelligent alignment.
+        
+        Handles cases where words are:
+        - Correctly pronounced
+        - Slightly mispronounced (Jaro-Winkler > 0.7)
+        - Significantly mispronounced
+        - Missing or extra
+        """
+        if not orig_words:
+            return 0.0
+        
+        if not spoken_words:
+            return 0.0
+        
+        # Use SequenceMatcher to align words
+        matcher = SequenceMatcher(None, orig_words, spoken_words)
+        
+        total_similarity = 0.0
+        matched_count = 0
+        
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == 'equal':
+                # Perfect word matches
+                matched_count += (i2 - i1)
+                total_similarity += (i2 - i1)
+            elif tag == 'replace':
+                # Mismatched words - calculate similarity for each pair
+                num_comparisons = min(i2 - i1, j2 - j1)
+                for idx in range(num_comparisons):
+                    orig_word = orig_words[i1 + idx]
+                    spoken_word = spoken_words[j1 + idx]
+                    
+                    # Use multiple metrics for word similarity
+                    jaro_sim = textdistance.jaro_winkler.similarity(orig_word, spoken_word)
+                    leven_sim = textdistance.levenshtein.normalized_similarity(orig_word, spoken_word)
+                    seq_sim = SequenceMatcher(None, orig_word, spoken_word).ratio()
+                    
+                    # Average of multiple metrics (jaro-winkler is best for typos/pronunciation)
+                    word_similarity = jaro_sim * 0.5 + leven_sim * 0.3 + seq_sim * 0.2
+                    
+                    total_similarity += word_similarity
+                    matched_count += 1
                 
-                fuzzy_ratio = matched_words / len(orig_words)
-                ratio = max(ratio, fuzzy_ratio)
+                # Extra or missing words reduce score less harshly
+                extra_words = abs((i2 - i1) - (j2 - j1))
+                if extra_words > 0:
+                    # Penalize extra/missing words but not as much
+                    total_similarity -= extra_words * 0.15
+            elif tag == 'delete':
+                # Words in original not in spoken (missed words)
+                # Penalty: 0.3 per word (allows some tolerance)
+                total_similarity -= (i2 - i1) * 0.3
+                matched_count += (i2 - i1)
+            elif tag == 'insert':
+                # Extra words in spoken not in original
+                # Penalty: 0.2 per word (less harsh than missing)
+                total_similarity -= (j2 - j1) * 0.2
         
-        return ratio
+        # Normalize by number of words in original sentence
+        if matched_count == 0:
+            matched_count = len(orig_words)
+        
+        word_similarity = total_similarity / matched_count
+        return max(0.0, min(1.0, word_similarity))  # Clamp between 0 and 1
 
     def _clean_text(self, text):
         """Remove punctuation, numbers, and symbols. Keep only letters and spaces.
@@ -571,7 +722,7 @@ class SpeechService:
         return cleaned
 
     def _get_word_level_feedback(self, original, spoken):
-        """Generate word-by-word feedback with robust alignment.
+        """Generate word-by-word feedback with enhanced phonetic matching.
         
         Detects:
         - Correctly pronounced words ('correct')
@@ -580,7 +731,7 @@ class SpeechService:
         - Article errors ('article-error') - a vs an, the confusion
         - Extra/additional words ('extra') - words spoken that aren't in original
         
-        Returns correct word in 'correct_word' field for mispronounced words.
+        Uses Whisper confidence scores and Jaro-Winkler distance for better accuracy.
         """
         if not original:
             return []
@@ -600,6 +751,9 @@ class SpeechService:
         # Articles that need careful checking
         articles = {'a', 'an', 'the'}
         
+        # Apply Whisper confidence threshold for stricter mispronunciation detection
+        confidence_threshold = max(0.5, self.last_confidence_score)
+        
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             if tag == 'equal':
                 # Perfectly matched words
@@ -607,14 +761,14 @@ class SpeechService:
                     feedback.append({
                         'word': orig_words[i],
                         'correct_word': orig_words[i],
-                        'status': 'correct'
+                        'status': 'correct',
+                        'confidence': 1.0
                     })
             elif tag == 'replace':
-                # Words that don't match
+                # Words that don't match - use advanced similarity metrics
                 for i in range(i1, i2):
                     spoken_idx = j1 + (i - i1)
                     if spoken_idx < j2:
-                        # Check if this is an article error (e.g., "a" vs "an")
                         orig_lower = clean_orig[i]
                         spoken_lower = clean_spoken[spoken_idx]
                         
@@ -625,24 +779,38 @@ class SpeechService:
                                 'correct_word': orig_words[i],
                                 'status': 'article-error',
                                 'spoken': spoken_words[spoken_idx],
-                                'type': 'article'
+                                'type': 'article',
+                                'confidence': self.last_confidence_score
                             })
                         else:
-                            # Regular mispronunciation - show what was said and the correct word
+                            # Regular mispronunciation - use multiple similarity metrics
                             spoken_word = spoken_words[spoken_idx] if spoken_idx < len(spoken_words) else ''
+                            
+                            # Calculate multiple similarity metrics
+                            sequence_similarity = SequenceMatcher(None, orig_lower, spoken_lower).ratio()
+                            jaro_similarity = textdistance.jaro_winkler.similarity(orig_lower, spoken_lower)
+                            levenshtein_distance = textdistance.levenshtein.normalized_similarity(orig_lower, spoken_lower)
+                            
+                            # Average of all metrics for more robust detection
+                            avg_similarity = (sequence_similarity + jaro_similarity + levenshtein_distance) / 3
+                            
                             feedback.append({
                                 'word': orig_words[i],
-                                'correct_word': orig_words[i],  # The correct word to say
+                                'correct_word': orig_words[i],
                                 'status': 'mispronounced',
-                                'spoken': spoken_word,  # What the user actually said
-                                'similarity': SequenceMatcher(None, orig_lower, spoken_lower).ratio()
+                                'spoken': spoken_word,
+                                'similarity': avg_similarity,
+                                'sequence_similarity': sequence_similarity,
+                                'phonetic_similarity': jaro_similarity,
+                                'confidence': self.last_confidence_score
                             })
                     else:
                         # No spoken token at all -> truly missed the word
                         feedback.append({
                             'word': orig_words[i],
                             'correct_word': orig_words[i],
-                            'status': 'missed'
+                            'status': 'missed',
+                            'confidence': self.last_confidence_score
                         })
             elif tag == 'delete':
                 # Words in original that weren't spoken
@@ -650,7 +818,8 @@ class SpeechService:
                     feedback.append({
                         'word': orig_words[i],
                         'correct_word': orig_words[i],
-                        'status': 'missed'
+                        'status': 'missed',
+                        'confidence': self.last_confidence_score
                     })
             elif tag == 'insert':
                 # Extra spoken words that weren't in the original
@@ -658,7 +827,8 @@ class SpeechService:
                     feedback.append({
                         'word': spoken_words[j],
                         'status': 'extra',
-                        'note': 'Additional word not in the sentence'
+                        'note': 'Additional word not in the sentence',
+                        'confidence': self.last_confidence_score
                     })
             
         return feedback

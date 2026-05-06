@@ -50,12 +50,16 @@ def create_app():
     JWTManager(app)
     init_db()
 
-    # Optimized CORS: Remove wildcard and restrict to necessary endpoints
+    # CORS configuration for web and mobile apps
     CORS(app,
          origins=[
              "http://localhost:5000",
              "http://localhost:3000",
-             "http://127.0.0.1:3000"
+             "http://127.0.0.1:3000",
+             "http://127.0.0.1:5000",
+             "http://192.168.1.6:5000",
+             "https://*.hf.space",      # Allow all Hugging Face Spaces
+             "https://huggingface.co",   # Allow HF main domain
          ],
          supports_credentials=True,
          max_age=3600
@@ -70,6 +74,25 @@ def create_app():
     app.register_blueprint(admin_bp, url_prefix='/api/admin')
     app.register_blueprint(online_books_bp, url_prefix='/api/online-books')
 
+    # Initialize SpeechService to load Whisper model on startup
+    try:
+        from services.speech_service import SpeechService
+        logger.info("[STARTUP] Pre-loading SpeechService...")
+        speech_service = SpeechService()
+        logger.info("[STARTUP] SpeechService initialized successfully")
+    except Exception as e:
+        logger.error(f"[STARTUP] Warning: Failed to initialize SpeechService: {e}")
+        logger.error("[STARTUP] Speech features may be unavailable")
+
+    # Home page route
+    @app.route('/', methods=['GET'])
+    def home():
+        return jsonify({
+            'message': 'Welcome to the Dyslexia Reading Assistant API!',
+            'health_check': '/api/health',
+            'status': 'online'
+        })
+
     # Health check endpoint (minimal overhead)
     @app.route('/api/health', methods=['GET'])
     def health_check():
@@ -79,10 +102,24 @@ def create_app():
             'version': '1.0.0'
         })
 
+    # Debug endpoint - shows connection info
+    @app.route('/api/debug/connection', methods=['GET'])
+    def debug_connection():
+        from flask import request
+        return jsonify({
+            'status': 'connected',
+            'client_ip': request.remote_addr,
+            'server_ip': '192.168.1.6',
+            'port': 5000,
+            'api_base': 'http://192.168.1.6:5000',
+            'message': 'If you can see this, the connection is working!'
+        })
+
     return app
 
 
 if __name__ == '__main__':
     app = create_app()
-    logger.info("API starting at http://localhost:5000")
-    app.run(debug=False, host='0.0.0.0', port=5000)
+    port = int(os.environ.get("PORT", 7860))
+    logger.info(f"API starting at http://0.0.0.0:{port}")
+    app.run(debug=False, host='0.0.0.0', port=port)

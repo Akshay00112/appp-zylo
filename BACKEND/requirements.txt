@@ -14,3 +14,10 @@ dnspython
 certifi
 pydub
 librosa
+openai-whisper>=20231114
+torch>=2.0.0
+torchaudio>=2.0.0
+phonetics>=1.0.5
+textdistance>=4.5.0
+gunicorn
+PyMuPDF

@@ -15,16 +15,21 @@ export const useAuth = () => {
 export const AuthProvider = ({ children }) => {
     const [user, setUser] = useState(null);
     const [token, setToken] = useState(null);
+    const [refreshToken, setRefreshToken] = useState(null);
     const [loading, setLoading] = useState(true);
     const [pdfHistory, setPdfHistory] = useState([]);
 
-    // Load token from storage on mount
+    // Load token and refresh token from storage on mount
     useEffect(() => {
         const loadToken = async () => {
             try {
                 const storedToken = await AsyncStorage.getItem('token');
-                if (storedToken) {
+                const storedRefreshToken = await AsyncStorage.getItem('refresh_token');
+                const storedUserId = await AsyncStorage.getItem('user_id');
+                
+                if (storedToken && storedRefreshToken && storedUserId) {
                     setToken(storedToken);
+                    setRefreshToken(storedRefreshToken);
                 } else {
                     setLoading(false);
                 }
@@ -38,9 +43,12 @@ export const AuthProvider = ({ children }) => {
 
     const logout = useCallback(async () => {
         setToken(null);
+        setRefreshToken(null);
         setUser(null);
         setPdfHistory([]);
         await AsyncStorage.removeItem('token');
+        await AsyncStorage.removeItem('refresh_token');
+        await AsyncStorage.removeItem('user_id');
     }, []);
 
     const fetchHistory = useCallback(async () => {
@@ -69,7 +77,11 @@ export const AuthProvider = ({ children }) => {
                     }
                 } catch (error) {
                     console.error('Token verification failed:', error);
-                    await logout();
+                    // Only log out if it's an actual authentication error (e.g. token rejected)
+                    if (error.response && (error.response.status === 401 || error.response.status === 404)) {
+                        await logout();
+                    }
+                    // If it's a 500/503 (database issue) or network error, keep tokens so user stays logged in
                 }
             }
             setLoading(false);
@@ -82,15 +94,23 @@ export const AuthProvider = ({ children }) => {
         try {
             const response = await api.post('/api/auth/login', { email, password });
             if (response.data.success) {
-                setToken(response.data.access_token);
-                setUser(response.data.user);
-                return { success: true, user: response.data.user };
+                const { access_token, refresh_token, user } = response.data;
+                
+                // Store tokens and user ID
+                await AsyncStorage.setItem('token', access_token);
+                await AsyncStorage.setItem('refresh_token', refresh_token);
+                await AsyncStorage.setItem('user_id', user.id);
+                
+                setToken(access_token);
+                setRefreshToken(refresh_token);
+                setUser(user);
+                return { success: true, user };
             }
             return { success: false, error: response.data.error };
         } catch (error) {
             return {
                 success: false,
-                error: error.response?.data?.error || 'Login failed',
+                error: error.response?.data?.error || (error.message === 'Network Error' ? 'Network connection failed. Check your IP/Firewall.' : error.message) || 'Login failed',
             };
         }
     }, []);
@@ -99,15 +119,23 @@ export const AuthProvider = ({ children }) => {
         try {
             const response = await api.post('/api/auth/register', { name, email, password });
             if (response.data.success) {
-                setToken(response.data.access_token);
-                setUser(response.data.user);
-                return { success: true, user: response.data.user };
+                const { access_token, refresh_token, user } = response.data;
+                
+                // Store tokens and user ID
+                await AsyncStorage.setItem('token', access_token);
+                await AsyncStorage.setItem('refresh_token', refresh_token);
+                await AsyncStorage.setItem('user_id', user.id);
+                
+                setToken(access_token);
+                setRefreshToken(refresh_token);
+                setUser(user);
+                return { success: true, user };
             }
             return { success: false, error: response.data.error };
         } catch (error) {
             return {
                 success: false,
-                error: error.response?.data?.error || 'Registration failed',
+                error: error.response?.data?.error || (error.message === 'Network Error' ? 'Network connection failed. Check your IP/Firewall.' : error.message) || 'Registration failed',
             };
         }
     }, []);
@@ -154,6 +182,7 @@ export const AuthProvider = ({ children }) => {
     const value = {
         user,
         token,
+        refreshToken,
         loading,
         isAuthenticated: !!user,
         login,

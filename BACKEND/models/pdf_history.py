@@ -9,6 +9,8 @@ class PdfHistory:
     def cleanup_duplicates(user_id):
         """Remove all duplicate entries for a user, keeping only the most recent one per book
         
+        Handles both uploaded PDFs (matched by pdf_name) and online books (matched by text_url)
+        
         Args:
             user_id: User's MongoDB ObjectId
             
@@ -19,18 +21,36 @@ class PdfHistory:
         user_id_obj = ObjectId(user_id) if isinstance(user_id, str) else user_id
         
         # Get all entries for this user
-        all_entries = list(history.find({'user_id': user_id_obj}).sort('pdf_name', 1).sort('updated_at', -1))
+        all_entries = list(history.find({'user_id': user_id_obj}).sort('updated_at', -1))
         
         deleted_count = 0
-        seen_books = {}
+        seen_uploaded_pdfs = {}  # Track by pdf_name
+        seen_online_books = {}   # Track by text_url or book_id
         
-        # Group by pdf_name and keep only the most recent one
-        for entry in all_entries:
+        # Sort entries by: online books first, then uploaded PDFs
+        online_books = [e for e in all_entries if e.get('isOnlineBook')]
+        uploaded_pdfs = [e for e in all_entries if not e.get('isOnlineBook')]
+        
+        # Process online books - deduplicate by text_url (primary) or book_id (secondary)
+        for entry in online_books:
+            # Use text_url if available, otherwise use book_id
+            unique_key = entry.get('text_url') or entry.get('book_id') or entry.get('pdf_name')
+            
+            if unique_key and unique_key not in seen_online_books:
+                # First occurrence - keep this one
+                seen_online_books[unique_key] = entry['_id']
+            else:
+                # Duplicate - delete it
+                result = history.delete_one({'_id': entry['_id']})
+                deleted_count += result.deleted_count
+        
+        # Process uploaded PDFs - deduplicate by pdf_name
+        for entry in uploaded_pdfs:
             pdf_name = entry.get('pdf_name', '')
             
-            if pdf_name not in seen_books:
+            if pdf_name not in seen_uploaded_pdfs:
                 # First occurrence - keep this one
-                seen_books[pdf_name] = entry['_id']
+                seen_uploaded_pdfs[pdf_name] = entry['_id']
             else:
                 # Duplicate - delete it
                 result = history.delete_one({'_id': entry['_id']})
@@ -43,6 +63,7 @@ class PdfHistory:
         """Check if a book already exists in user's history
         
         Uses pdf_name for matching (original filename) to detect re-uploads
+        Only matches uploaded PDFs, not online books
         
         Args:
             user_id: User's MongoDB ObjectId
@@ -62,8 +83,54 @@ class PdfHistory:
         return existing
     
     @staticmethod
+    def find_existing_online_book(user_id, text_url=None, book_id=None):
+        """Check if an online book already exists in user's history
+        
+        Uses text_url (primary) or book_id (secondary) for matching
+        Only matches online books, not uploaded PDFs
+        
+        Args:
+            user_id: User's MongoDB ObjectId
+            text_url: URL of the online book text
+            book_id: Book ID from the source (e.g., Project Gutenberg ID)
+            
+        Returns:
+            Existing entry dict if found, None if not found
+        """
+        history = get_history_collection()
+        user_id_obj = ObjectId(user_id) if isinstance(user_id, str) else user_id
+        
+        # Try to match by text_url first (most reliable)
+        if text_url:
+            existing = history.find_one({
+                'user_id': user_id_obj,
+                'text_url': text_url,
+                'isOnlineBook': True
+            })
+            if existing:
+                return existing
+        
+        # Try to match by book_id if text_url didn't match
+        if book_id:
+            existing = history.find_one({
+                'user_id': user_id_obj,
+                'book_id': book_id,
+                'isOnlineBook': True
+            })
+            if existing:
+                return existing
+        
+        return None
+    
+
+    
+    @staticmethod
     def add_to_history(user_id, pdf_name, pdf_path=None, total_pages=0, total_sentences=0, file_size=0, **kwargs):
         """Add a new entry to user's history or update if already exists
+        
+        Automatically deduplicates entries:
+        - For uploaded PDFs: matches by pdf_name
+        - For online books: matches by text_url (primary) or book_id (secondary)
         
         Args:
             user_id: User's MongoDB ObjectId
@@ -72,7 +139,7 @@ class PdfHistory:
             total_pages: Number of pages
             total_sentences: Number of sentences
             file_size: File size in bytes
-            **kwargs: Additional metadata (text_url, isOnlineBook, author, source, etc.)
+            **kwargs: Additional metadata (text_url, isOnlineBook, author, source, book_id, etc.)
             
         Returns:
             history_id: ID of the entry (new or existing)
@@ -80,22 +147,32 @@ class PdfHistory:
         history = get_history_collection()
         user_id_obj = ObjectId(user_id) if isinstance(user_id, str) else user_id
         
-        # Check if entry already exists (for uploaded PDFs, use pdf_name only)
-        existing = PdfHistory.find_existing_entry(user_id_obj, pdf_name, pdf_path)
+        is_online_book = kwargs.get('isOnlineBook', False)
+        
+        # Determine which entry to match based on book type
+        existing = None
+        if is_online_book:
+            # For online books, match by text_url or book_id
+            text_url = kwargs.get('text_url')
+            book_id = kwargs.get('book_id')
+            existing = PdfHistory.find_existing_online_book(user_id_obj, text_url, book_id)
+        else:
+            # For uploaded PDFs, match by pdf_name
+            existing = PdfHistory.find_existing_entry(user_id_obj, pdf_name, pdf_path)
         
         if existing:
-            # Update existing entry with new file path and metadata
+            # Update existing entry with new metadata
             update_data = {
-                'pdf_path': pdf_path,  # Update to new UUID-prefixed filename
+                'pdf_path': pdf_path,
                 'total_pages': total_pages,
                 'total_sentences': total_sentences,
                 'file_size': file_size,
                 'updated_at': datetime.utcnow()
             }
             
-            # Update metadata fields if provided
+            # Update metadata fields if provided (but don't override tracking fields)
             for key, value in kwargs.items():
-                if key not in ['last_page', 'status', 'created_at']:  # Don't override these
+                if key not in ['last_page', 'status', 'created_at', 'current_sentence', 'completed_sentences', 'total_attempts', 'correct_attempts']:
                     update_data[key] = value
             
             history.update_one(
@@ -119,13 +196,20 @@ class PdfHistory:
                 'updated_at': datetime.utcnow()
             }
             
-            # Add any additional metadata (like text_url for online books)
+            # Add any additional metadata
             for key, value in kwargs.items():
                 if key not in entry:  # Don't override core fields
                     entry[key] = value
             
             result = history.insert_one(entry)
-            return str(result.inserted_id)
+            history_id = str(result.inserted_id)
+            
+            # Clean up any other duplicates for this user
+            # This helps with cleaning up old duplicates from before this fix
+            PdfHistory.cleanup_duplicates(user_id_obj)
+            
+            return history_id
+
 
     @staticmethod
     def get_user_history(user_id, limit=20):

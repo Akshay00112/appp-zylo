@@ -1,10 +1,11 @@
 # backend/routes/auth_routes.py
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import create_access_token, get_jwt_identity
-from datetime import timedelta
+from datetime import timedelta, datetime
 from models.user import User
 from routes.auth_middleware import jwt_required_custom
 import logging
+import uuid
 
 auth_bp = Blueprint('auth', __name__)
 logger = logging.getLogger(__name__)
@@ -46,27 +47,41 @@ def register():
         if error:
             return jsonify({'success': False, 'error': error}), 409
         
-        # Create access token
+        # Create access token (7 days)
         access_token = create_access_token(
             identity=str(user['_id']),
-            expires_delta=timedelta(days=30)
+            expires_delta=timedelta(days=7)
         )
+        
+        # Create refresh token (30 days)
+        refresh_token = str(uuid.uuid4())
+        refresh_expires = datetime.utcnow() + timedelta(days=30)
+        
+        # Store refresh token with validation
+        token_stored = User.store_refresh_token(str(user['_id']), refresh_token, refresh_expires)
+        if not token_stored:
+            logger.warning(f"Failed to store refresh token for user: {user['_id']}")
+            # Continue anyway - token still valid, just not persisted for refresh
+            # User will need to re-login if session is cleared
         
         return jsonify({
             'success': True,
             'message': 'Account created successfully',
             'user': User.to_dict(user),
-            'access_token': access_token
+            'access_token': access_token,
+            'refresh_token': refresh_token,
+            'expires_in': 7 * 24 * 60 * 60  # 7 days in seconds
         }), 201
         
-    except ConnectionError:
+    except ConnectionError as db_error:
+        logger.error(f"Database connection error during registration: {str(db_error)}")
         return jsonify({
             'success': False, 
-            'error': 'Database connection error. Please ensure MongoDB is running.'
+            'error': 'Database service temporarily unavailable. Please try again in a moment.'
         }), 503
     except Exception as e:
-        logger.error(f"Registration error: {str(e)}")
-        return jsonify({'success': False, 'error': 'Registration failed'}), 500
+        logger.error(f"Unexpected registration error: {str(e)}", exc_info=True)
+        return jsonify({'success': False, 'error': 'Registration failed. Please try again.'}), 500
 
 
 @auth_bp.route('/login', methods=['POST'])
@@ -98,30 +113,52 @@ def login():
                 }), 401
             
             # Record login activity
-            User.update_login_activity(user['_id'])
+            try:
+                User.update_login_activity(user['_id'])
+            except Exception as activity_error:
+                logger.warning(f"Failed to record login activity: {activity_error}")
+                # Continue anyway - not critical
             
-            # Create access token
+            # Create access token (7 days)
             access_token = create_access_token(
                 identity=str(user['_id']),
-                expires_delta=timedelta(days=30)
+                expires_delta=timedelta(days=7)
             )
+            
+            # Create refresh token (30 days)
+            refresh_token = str(uuid.uuid4())
+            refresh_expires = datetime.utcnow() + timedelta(days=30)
+            
+            # Store refresh token with validation
+            token_stored = User.store_refresh_token(str(user['_id']), refresh_token, refresh_expires)
+            if not token_stored:
+                logger.warning(f"Failed to store refresh token for user: {user['_id']}")
+                # Continue anyway - token still valid, just not persisted for refresh
             
             return jsonify({
                 'success': True,
                 'message': 'Login successful',
                 'user': User.to_dict(user),
-                'access_token': access_token
+                'access_token': access_token,
+                'refresh_token': refresh_token,
+                'expires_in': 7 * 24 * 60 * 60  # 7 days in seconds
             }), 200
             
         except ConnectionError as db_error:
             logger.error(f"Database connection error during login: {str(db_error)}")
             return jsonify({
                 'success': False, 
-                'error': 'Service temporarily unavailable. Please try again in a moment.'
+                'error': 'Database service temporarily unavailable. Please try again in a moment.'
             }), 503
+        except Exception as e:
+            logger.error(f"Unexpected error during login: {str(e)}")
+            return jsonify({
+                'success': False,
+                'error': 'Login failed. Please check your connection and try again.'
+            }), 500
             
     except Exception as e:
-        logger.error(f"Login error: {str(e)}")
+        logger.error(f"Unexpected login error: {str(e)}", exc_info=True)
         return jsonify({'success': False, 'error': 'Login failed. Please try again.'}), 500
 
 
@@ -258,3 +295,92 @@ def forgot_password():
     except Exception as e:
         print(f"[ERROR] Forgot password failed: {e}")
         return jsonify({'success': False, 'error': 'Forgot password request failed'}), 500
+
+
+@auth_bp.route('/refresh', methods=['POST'])
+def refresh_access_token():
+    """Refresh access token using refresh token
+    
+    Request body:
+    {
+        "user_id": "user_id",
+        "refresh_token": "refresh_token"
+    }
+    
+    Response:
+    {
+        "success": true,
+        "access_token": "new_access_token",
+        "expires_in": 604800
+    }
+    """
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({'success': False, 'error': 'No data provided'}), 400
+        
+        user_id = data.get('user_id', '')
+        refresh_token = data.get('refresh_token', '')
+        
+        if not user_id or not refresh_token:
+            return jsonify({
+                'success': False,
+                'error': 'user_id and refresh_token are required'
+            }), 400
+        
+        # Validate refresh token
+        if not User.validate_refresh_token(user_id, refresh_token):
+            return jsonify({
+                'success': False,
+                'error': 'Invalid or expired refresh token. Please log in again.'
+            }), 401
+        
+        # Generate new access token (7 days)
+        new_access_token = create_access_token(
+            identity=user_id,
+            expires_delta=timedelta(days=7)
+        )
+        
+        logger.info(f"[AUTH] Refreshed token for user: {user_id}")
+        
+        return jsonify({
+            'success': True,
+            'access_token': new_access_token,
+            'expires_in': 7 * 24 * 60 * 60  # 7 days in seconds
+        }), 200
+        
+    except ConnectionError as db_error:
+        logger.error(f"Database error during token refresh: {str(db_error)}")
+        return jsonify({
+            'success': False,
+            'error': 'Database service temporarily unavailable. Please try again.'
+        }), 503
+    except Exception as e:
+        logger.error(f"Token refresh error: {str(e)}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'error': 'Token refresh failed. Please try again.'
+        }), 500
+
+
+@auth_bp.route('/logout-all', methods=['POST'])
+@jwt_required_custom
+def logout_all():
+    """Logout user from all devices by revoking refresh token"""
+    try:
+        user_id = get_jwt_identity()
+        User.revoke_refresh_token(user_id)
+        
+        logger.info(f"[AUTH] User logged out from all devices: {user_id}")
+        
+        return jsonify({
+            'success': True,
+            'message': 'Logged out from all devices'
+        }), 200
+        
+    except Exception as e:
+        logger.error(f"Logout all error: {str(e)}")
+        return jsonify({
+            'success': False,
+            'error': 'Logout failed'
+        }), 500

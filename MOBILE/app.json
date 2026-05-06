@@ -33,9 +33,6 @@
     "experiments": {
       "newArchEnabled": false
     },
-    "plugins": [
-      "expo-audio"
-    ],
     "extra": {
       "eas": {
         "projectId": "da2c72d4-4757-4b6b-b09f-f367d102a58c"
